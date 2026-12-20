@@ -1,0 +1,14 @@
+{
+  "name": "Zapwhat 3 - Celular do RPG",
+  "version": "1.0.0",
+  "manifest_version": 1,
+  "author": "Mestre",
+  "description": "Celular com app de mensagens para players e NPCs.",
+  "action": {
+    "title": "Celular",
+    "icon": "icon.svg",
+    "popover": "index.html",
+    "width": 400,
+    "height": 760
+  }
+}
