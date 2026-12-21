@@ -2,6 +2,7 @@ import OBR from "https://esm.sh/@owlbear-rodeo/sdk@3";
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
 import { SUPABASE_URL, SUPABASE_ANON_KEY } from "./config.js";
 import { GAMES } from "./games.js";
+import { CLOCK_KEY, defaultClock, normClock, clockNow, makeClock, SPEEDS, fmtTime, fmtDate, fmtDateShort, fmtDateLong, toInputDate, toInputTime, fromInputs } from "./clock.js";
 
 /* ============ utilidades ============ */
 const $ = (s) => document.querySelector(s);
@@ -21,6 +22,11 @@ const timeOf = (iso) => new Date(iso).toLocaleTimeString("pt-BR", { hour: "2-dig
 const dayOf = (iso) => new Date(iso).toLocaleDateString("pt-BR");
 const sameDay = (a, b) => dayOf(a) === dayOf(b);
 const stamp = (iso) => (sameDay(iso, new Date().toISOString()) ? timeOf(iso) : new Date(iso).toLocaleDateString("pt-BR", { day: "2-digit", month: "2-digit" }));
+
+const gnow = () => clockNow(S.clock);
+const mTime = (m) => (m.game_ts != null ? fmtTime(+m.game_ts) : timeOf(m.created_at));
+const mDay = (m) => (m.game_ts != null ? fmtDate(+m.game_ts) : dayOf(m.created_at));
+const mStamp = (m) => (m.game_ts != null ? (fmtDate(+m.game_ts) === fmtDate(gnow()) ? fmtTime(+m.game_ts) : fmtDateShort(+m.game_ts)) : stamp(m.created_at));
 
 function toast(msg) {
   const t = document.createElement("div");
@@ -67,6 +73,8 @@ const S = {
   phones: [], chats: [], members: [], messages: [],
   viewId: null, screen: "home", chatId: null, form: null, delArm: null, draft: "",
   reads: {}, notes: [], scores: [], noteId: null, gameId: null, gameFresh: false, scoreEdit: null,
+  contacts: [], contactEdit: null, renaming: false, clock: defaultClock(), cal: null,
+  calc: { disp: "0", acc: null, op: null, fresh: true }, sw: { run: false, t0: 0, acc: 0 },
 };
 let stopFn = null, noteTimer = null, noteDirty = false;
 let sb;
@@ -77,10 +85,7 @@ const memberIds = (chatId) => S.members.filter((m) => m.chat_id === chatId).map(
 const msgsOf = (chatId) => S.messages.filter((m) => m.chat_id === chatId);
 
 function myPhone() {
-  return (
-    S.phones.find((p) => p.kind === "player" && p.player_id === S.playerId) ||
-    S.phones.find((p) => p.id === lsGet(`zw:claim:${S.room}`))
-  );
+  return S.phones.find((p) => p.kind === "player" && p.player_id === S.playerId);
 }
 const cur = () => (S.isGM ? phoneById(S.viewId) : myPhone());
 const canSend = () => { const p = cur(); return !!p && (!S.isGM || p.kind === "npc"); };
@@ -94,13 +99,24 @@ function chatsOf(phoneId) {
     })
     .sort((a, b) => (b.last?.created_at || b.chat.created_at).localeCompare(a.last?.created_at || a.chat.created_at));
 }
+function nameFor(viewer, target) {
+  if (!target) return { name: "Desconhecido", short: "?", avatar: null, known: false };
+  if (viewer && viewer.id === target.id) return { name: "Você", short: "Você", avatar: target.avatar, known: true };
+  if (!viewer || viewer.kind === "npc") return { name: target.name, short: target.name, avatar: target.avatar, known: true };
+  const c = S.contacts.find((x) => x.owner_id === viewer.id && x.target_id === target.id);
+  if (c) return { name: c.alias, short: c.alias, avatar: target.avatar, known: true };
+  return { name: "Desconhecido · " + fmtNum(target.number), short: fmtNum(target.number), avatar: null, known: false };
+}
 function chatInfo(chat, viewerId) {
+  const v = phoneById(viewerId);
   if (chat.kind === "group") {
-    const names = memberIds(chat.id).map((id) => phoneById(id)?.name).filter(Boolean).join(", ");
-    return { name: chat.name || "Grupo", avatar: null, sub: names, group: true };
+    const names = memberIds(chat.id).map((id) => nameFor(v, phoneById(id)).short).join(", ");
+    return { name: chat.name || "Grupo", sub: names, group: true, known: true, av: { name: chat.name || "Grupo" } };
   }
   const other = phoneById(memberIds(chat.id).find((id) => id !== viewerId)) || phoneById(memberIds(chat.id)[0]);
-  return { name: other?.name || "Desconhecido", avatar: other?.avatar, sub: other ? fmtNum(other.number) : "", group: false };
+  const n = nameFor(v, other);
+  const real = S.isGM && v?.kind === "player" && other ? ` · real: ${other.name}` : "";
+  return { name: n.name, sub: (other ? fmtNum(other.number) : "") + real, group: false, known: n.known, other, av: { name: n.known ? n.name : "?", avatar: n.avatar } };
 }
 const readKey = (pid, cid) => `zw:read:${S.room}:${pid}:${cid}`;
 const lastRead = (pid, cid) => S.reads[readKey(pid, cid)] ?? (S.reads[readKey(pid, cid)] = lsGet(readKey(pid, cid)) || "");
@@ -123,9 +139,10 @@ async function loadAll() {
   const err = p.error || c.error || m.error || msg.error;
   if (err) { toast("Erro ao carregar: " + err.message); return; }
   S.phones = p.data; S.chats = c.data; S.members = m.data; S.messages = msg.data.reverse();
-  const [nt, sc] = await Promise.all([q("notes"), q("scores")]);
-  if (nt.error || sc.error) {
-    if (!S.warnedNew) { S.warnedNew = true; toast("Notas/jogos: rode o SQL de atualização no Supabase"); }
+  const [nt, sc, ct] = await Promise.all([q("notes"), q("scores"), q("contacts")]);
+  S.contacts = ct.data || [];
+  if (nt.error || sc.error || ct.error) {
+    if (!S.warnedNew) { S.warnedNew = true; toast("Rode o SQL de atualização no Supabase (notas, jogos ou contatos)"); }
   }
   noteFromDom();
   const keep = noteDirty ? S.notes.find((n) => n.id === S.noteId) : null;
@@ -142,15 +159,16 @@ function scheduleReload() {
 
 function subscribe() {
   const ch = sb.channel("zw-" + S.room);
-  ["phones", "chats", "chat_members", "notes", "scores"].forEach((table) =>
+  ["phones", "chats", "chat_members", "notes", "scores", "contacts"].forEach((table) =>
     ch.on("postgres_changes", { event: "*", schema: "public", table }, (pl) => {
       const row = pl.new && Object.keys(pl.new).length ? pl.new : pl.old;
       if (!row || row.room === undefined || row.room === S.room) scheduleReload();
     })
   );
-  ch.on("postgres_changes", { event: "*", schema: "public", table: "messages" }, (pl) => {
+  ch.on("postgres_changes", { event: "*", schema: "public", table: "messages" }, async (pl) => {
     if (pl.eventType === "INSERT") {
       if (pl.new.room !== S.room) return;
+      if (!S.chats.some((c) => c.id === pl.new.chat_id)) await loadAll();
       if (addMsg(pl.new)) onIncoming(pl.new);
     } else {
       const row = pl.new && Object.keys(pl.new).length ? pl.new : pl.old;
@@ -168,9 +186,14 @@ function addMsg(m) {
 }
 function onIncoming(m) {
   const p = cur();
-  if (!p) return;
-  const mine = memberIds(m.chat_id).includes(p.id);
+  const mem = memberIds(m.chat_id);
+  const mine = !!p && mem.includes(p.id);
   if (mine && m.sender_id !== p.id) beep();
+  if (S.isGM) {
+    const npc = mem.map(phoneById).find((x) => x && x.kind === "npc" && x.id !== m.sender_id && x.id !== p?.id);
+    if (npc) { beep(); toast(`💬 ${npc.name}: ${m.body.slice(0, 40)}`); }
+  }
+  if (!p) return;
   if (S.screen === "chat" && S.chatId === m.chat_id) {
     if (mine) markRead(p.id, m.chat_id);
     renderMsgs();
@@ -178,9 +201,10 @@ function onIncoming(m) {
   updateBadge();
 }
 function updateBadge() {
-  if (S.isGM || !OBR.isAvailable) return;
-  const p = cur();
-  const n = p ? totalUnread(p.id) : 0;
+  if (!OBR.isAvailable) return;
+  let n = 0;
+  if (S.isGM) n = S.phones.filter((x) => x.kind === "npc").reduce((a, x) => a + totalUnread(x.id), 0);
+  else { const p = cur(); n = p ? totalUnread(p.id) : 0; }
   OBR.action.setBadgeText(n ? String(n) : undefined).catch(() => {});
 }
 
@@ -214,7 +238,7 @@ function render() {
     gmbar = `<div class="gmbar">
       <select id="viewsel">
         <option value="">— escolher celular —</option>
-        ${sorted.map((x) => `<option value="${x.id}" ${x.id === S.viewId ? "selected" : ""}>${x.kind === "npc" ? "🎭 NPC" : "👤 Player"}: ${esc(x.name)} (${fmtNum(x.number)})</option>`).join("")}
+        ${sorted.map((x) => `<option value="${x.id}" ${x.id === S.viewId ? "selected" : ""}>${x.kind === "npc" ? "🎭 NPC" : "👤 Player"}: ${esc(x.name)} (${fmtNum(x.number)})${x.kind === "npc" && totalUnread(x.id) ? ` • ${totalUnread(x.id)} nova(s)` : ""}</option>`).join("")}
       </select>
       <button data-act="gm">⚙ Painel</button>
     </div>`;
@@ -225,13 +249,15 @@ function render() {
     screen = {
       home: homeScreen, zap: zapScreen, chat: chatScreen, newchat: newChatScreen,
       newgroup: newGroupScreen, settings: settingsScreen, gm: gmScreen,
-      notes: notesScreen, note: noteScreen, games: gamesScreen, game: gameScreen, board: boardScreen,
+      export: exportScreen, notes: notesScreen, note: noteScreen, games: gamesScreen, game: gameScreen, board: boardScreen,
+      contacts: contactsScreen, calc: calcScreen, clock: clockScreen, calendar: calendarScreen, flash: flashScreen,
     }[S.screen]();
   }
+  saveUi();
   const bg = showWall ? `background:${wallCss(p.wallpaper)};` : "";
   $app.innerHTML = `${gmbar}
     <div class="phone" style="${bg}">
-      <div class="status"><span id="clock">${new Date().toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit" })}</span><span>📶 🔋</span></div>
+      <div class="status"><span id="clock">${fmtTime(gnow())}</span><span>📶 🔋</span></div>
       <div class="screen">${screen}</div>
       <div class="nav ${showWall ? "" : "dark"}"><i data-act="home" title="Início"></i></div>
     </div>`;
@@ -243,6 +269,23 @@ function render() {
   }
   if (S.screen === "chat") { renderMsgs(); }
   if (S.screen === "game" && S.gameFresh) launchGame();
+}
+
+const UI_OK = ["home", "zap", "chat", "newchat", "newgroup", "notes", "note", "games", "board", "contacts", "calc", "clock", "calendar", "settings", "gm"];
+const uiKey = () => `zw:ui:${S.room}:${S.playerId}`;
+function saveUi() {
+  if (!UI_OK.includes(S.screen)) return;
+  lsSet(uiKey(), { screen: S.screen, chatId: S.chatId, noteId: S.noteId, gameId: S.gameId });
+}
+function restoreUi() {
+  const u = lsGet(uiKey());
+  if (!u || !UI_OK.includes(u.screen)) return;
+  if (u.screen === "chat" && !S.chats.some((c) => c.id === u.chatId)) return;
+  if (u.screen === "note" && !S.notes.some((n) => n.id === u.noteId)) return;
+  if (u.screen === "board" && !GAMES.some((g) => g.id === u.gameId)) return;
+  if (u.screen !== "gm" && !cur()) return;
+  if (u.screen === "gm" && !S.isGM) return;
+  S.screen = u.screen; S.chatId = u.chatId; S.noteId = u.noteId; S.gameId = u.gameId;
 }
 
 function claimScreen() {
@@ -259,13 +302,18 @@ function gmEmpty() {
 function homeScreen() {
   const p = cur();
   const n = totalUnread(p.id);
-  const now = new Date();
-  return `<div class="bigclock"><b>${now.toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit" })}</b>
-      <span>${now.toLocaleDateString("pt-BR", { weekday: "long", day: "numeric", month: "long" })}</span></div>
+  const now = gnow();
+  return `<div class="bigclock"><b id="bigtime">${fmtTime(now)}</b>
+      <span id="bigdate">${fmtDateLong(now)}</span></div>
     <div class="apps">
       <div class="app" data-act="zap"><div class="ico" style="background:linear-gradient(145deg,#25d3b0,#0b8f78)">💬</div>Zapwhat 3${n ? `<span class="badge">${n}</span>` : ""}</div>
+      <div class="app" data-act="contacts"><div class="ico" style="background:linear-gradient(145deg,#42a5f5,#1565c0)">📇</div>Contatos</div>
       <div class="app" data-act="notes"><div class="ico" style="background:linear-gradient(145deg,#ffd54f,#f9a825)">📝</div>Notas</div>
       <div class="app" data-act="games"><div class="ico" style="background:linear-gradient(145deg,#ef5350,#ad1457)">🎮</div>Jogos</div>
+      <div class="app" data-act="calcapp"><div class="ico" style="background:linear-gradient(145deg,#ff9800,#e65100)">🧮</div>Calculadora</div>
+      <div class="app" data-act="clockapp"><div class="ico" style="background:linear-gradient(145deg,#455a64,#263238)">🕒</div>Relógio</div>
+      <div class="app" data-act="calendar"><div class="ico" style="background:linear-gradient(145deg,#ec407a,#ad1457)">📅</div>Calendário</div>
+      <div class="app" data-act="flash"><div class="ico" style="background:linear-gradient(145deg,#fff59d,#fbc02d)">🔦</div>Lanterna</div>
       <div class="app" data-act="settings"><div class="ico" style="background:linear-gradient(145deg,#8e9eab,#4b5a66)">⚙️</div>Ajustes</div>
       ${S.isGM ? `<div class="app" data-act="gm"><div class="ico" style="background:linear-gradient(145deg,#7e57c2,#4527a0)">🎭</div>Painel</div>` : ""}
     </div>`;
@@ -282,10 +330,10 @@ function zapScreen() {
       ${list.length ? list.map(({ chat, last }) => {
         const i = chatInfo(chat, p.id);
         const u = unread(p.id, chat.id);
-        const who = last && chat.kind === "group" ? (phoneById(last.sender_id)?.name?.split(" ")[0] || "?") + ": " : last && last.sender_id === p.id ? "Você: " : "";
+        const who = last && chat.kind === "group" ? (nameFor(p, phoneById(last.sender_id)).short.split(" ")[0] || "?") + ": " : last && last.sender_id === p.id ? "Você: " : "";
         return `<div class="row" data-act="open" data-id="${chat.id}">
-          ${i.group ? avatar({ name: i.name }) : avatar(i)}
-          <div class="mid"><div class="t"><b>${esc(i.name)}</b><small>${last ? stamp(last.created_at) : ""}</small></div>
+          ${avatar(i.av)}
+          <div class="mid"><div class="t"><b>${esc(i.name)}</b><small>${last ? mStamp(last) : ""}</small></div>
           <div class="last"><span>${last ? esc(who + last.body) : "<i>Sem mensagens</i>"}</span>${u ? `<span class="badge">${u}</span>` : ""}</div></div>
         </div>`;
       }).join("") : `<div class="empty">Nenhuma conversa ainda.${canSend() ? "<br>Toque em <b>＋ Conversa</b> e digite um número." : ""}</div>`}
@@ -299,10 +347,16 @@ function chatScreen() {
   const i = chatInfo(chat, p.id);
   markRead(p.id, chat.id);
   updateBadge();
+  const playerView = p.kind === "player" && canSend();
+  const cn = i.other ? S.contacts.find((c) => c.owner_id === p.id && c.target_id === i.other.id) : null;
+  const banner = playerView && !i.group && i.other && (!i.known || S.renaming)
+    ? `<div class="menu"><input id="cn-name" class="cnin" placeholder="Salvar contato como..." value="${esc(cn?.alias || "")}"><button class="btn s" data-act="contact-save" data-id="${i.other.id}">Salvar</button></div>` : "";
   return `<div class="head"><button data-act="zap">‹</button>
-      ${i.group ? avatar({ name: i.name }, "s") : avatar(i, "s")}
+      ${avatar(i.av, "s")}
       <div class="who"><b>${esc(i.name)}</b><span class="sub">${esc(i.sub)}</span></div>
+      ${playerView && !i.group && i.known ? `<button data-act="contact-rename" title="Renomear contato">✎</button>` : ""}
       <button data-act="export-chat" title="Exportar conversa">⤓</button></div>
+    ${banner}
     <div class="chatbg" style="flex:1;min-height:0;display:flex;flex-direction:column"><div id="msgs"></div></div>
     ${canSend()
       ? `<div class="composer"><textarea id="inp" rows="1" placeholder="Mensagem"></textarea><button class="send" data-act="send">➤</button></div>`
@@ -316,14 +370,15 @@ function renderMsgs() {
   const chat = S.chats.find((c) => c.id === S.chatId);
   if (!p || !chat) return;
   const near = el.scrollHeight - el.scrollTop - el.clientHeight < 80 || !el.childElementCount;
-  let prev = null;
+  let prevDay = null;
   el.innerHTML = msgsOf(chat.id).map((m) => {
     let out = "";
-    if (!prev || !sameDay(prev, m.created_at)) out += `<div class="day">${dayOf(m.created_at)}</div>`;
-    prev = m.created_at;
+    const dd = mDay(m);
+    if (dd !== prevDay) out += `<div class="day">${dd}</div>`;
+    prevDay = dd;
     const mine = m.sender_id === p.id;
-    const sender = phoneById(m.sender_id);
-    out += `<div class="msg ${mine ? "out" : "in"}">${chat.kind === "group" && !mine ? `<span class="snd" style="color:hsl(${hue(sender?.name)} 70% 70%)">${esc(sender?.name || "?")}</span>` : ""}${esc(m.body)}<time>${timeOf(m.created_at)}</time></div>`;
+    const sn = nameFor(p, phoneById(m.sender_id)).short;
+    out += `<div class="msg ${mine ? "out" : "in"}">${chat.kind === "group" && !mine ? `<span class="snd" style="color:hsl(${hue(sn)} 70% 70%)">${esc(sn)}</span>` : ""}${esc(m.body)}<time>${mTime(m)}</time></div>`;
     return out;
   }).join("");
   if (near) el.scrollTop = el.scrollHeight;
@@ -334,6 +389,7 @@ function newChatScreen() {
     <div class="body"><div class="form">
       <label>Número do contato</label>
       <input id="num" inputmode="numeric" placeholder="Ex.: 91234-5678">
+      ${cur()?.kind === "player" ? `<label>Salvar contato como (opcional)</label><input id="num-name" placeholder="Ex.: Mercador">` : ""}
       <button class="btn" data-act="start-chat">Iniciar conversa</button>
     </div></div>`;
 }
@@ -541,6 +597,134 @@ async function upsertScore(game, phoneId, score, force) {
   return true;
 }
 
+/* ============ exportar (tela) ============ */
+function exportScreen() {
+  if (!S.exp) { S.screen = "home"; return homeScreen(); }
+  return `<div class="head dark"><button data-act="exp-back">‹</button><div class="who"><b>Exportar conversa</b><span class="sub">${esc(S.exp.name)}</span></div></div>
+    <div class="body"><div class="form">
+      <textarea id="exp-text" readonly rows="14" style="font-size:12px;line-height:1.4">${esc(S.exp.text)}</textarea>
+      <button class="btn" data-act="exp-download">⬇ Baixar arquivo .txt</button>
+      <button class="btn alt" data-act="exp-copy">📋 Copiar texto</button>
+      <div class="hint">Se o download não funcionar aqui dentro do Owlbear, use Copiar e cole num bloco de notas.</div>
+    </div></div>`;
+}
+
+/* ============ contatos ============ */
+function contactsScreen() {
+  const p = cur();
+  const npc = p.kind === "npc";
+  const list = (npc
+    ? S.phones.filter((x) => x.id !== p.id).map((x) => ({ id: null, target: x, alias: x.name }))
+    : S.contacts.filter((c) => c.owner_id === p.id).map((c) => ({ id: c.id, target: phoneById(c.target_id), alias: c.alias })).filter((x) => x.target)
+  ).sort((a, b) => a.alias.localeCompare(b.alias));
+  return `<div class="head contacts"><button data-act="home">‹</button><div class="who"><b style="font-size:19px">Contatos</b><span class="sub">${esc(p.name)}</span></div></div>
+    ${!npc && canSend() ? `<div class="form" style="border-bottom:1px solid #1d2a31;padding:12px 14px">
+      <input id="ct-num" inputmode="numeric" placeholder="Número (ex.: 91234-5678)">
+      <input id="ct-name" placeholder="Nome do contato">
+      <button class="btn s" data-act="contact-add">＋ Adicionar contato</button></div>` : ""}
+    <div class="body">
+      ${list.length ? list.map((c) => {
+        const edit = c.id && S.contactEdit === c.id;
+        return `<div class="row" ${edit ? 'style="cursor:default"' : `data-act="contact-chat" data-id="${c.target.id}"`}>
+          ${avatar({ name: c.alias, avatar: c.target.avatar }, "s")}
+          <div class="mid">${edit ? `<input id="ct-edit" class="cnin" value="${esc(c.alias)}">` : `<b>${esc(c.alias)}</b>`}<div class="last"><span class="num">${fmtNum(c.target.number)}</span></div></div>
+          ${c.id ? (edit ? `<button class="btn s" data-act="contact-edit-save" data-id="${c.id}">✔</button>`
+            : `<button class="btn s alt" data-act="contact-edit" data-id="${c.id}">✎</button><button class="btn s ${S.delArm === c.id ? "red" : "alt"}" data-act="contact-del" data-id="${c.id}">${S.delArm === c.id ? "?" : "🗑"}</button>`) : ""}
+        </div>`;
+      }).join("") : `<div class="empty">📇<br>Nenhum contato salvo.<br>Quando alguém te escrever, salve o número com um nome.</div>`}
+    </div>`;
+}
+
+/* ============ calculadora ============ */
+function calcPress(k) {
+  const c = S.calc;
+  const apply = (a, b, op) => ({ "+": a + b, "−": a - b, "×": a * b, "÷": b === 0 ? NaN : a / b }[op]);
+  const show = (n) => (Number.isFinite(n) ? String(parseFloat(n.toPrecision(10))) : "Erro");
+  if (/^\d$/.test(k)) {
+    if (c.fresh || c.disp === "0" || c.disp === "Erro") c.disp = k; else if (c.disp.length < 12) c.disp += k;
+    c.fresh = false;
+  } else if (k === ".") {
+    if (c.fresh || c.disp === "Erro") { c.disp = "0."; c.fresh = false; } else if (!c.disp.includes(".")) c.disp += ".";
+  } else if (k === "C") {
+    S.calc = { disp: "0", acc: null, op: null, fresh: true };
+  } else if (c.disp === "Erro") {
+    return;
+  } else if (k === "±") {
+    c.disp = show(-parseFloat(c.disp));
+  } else if (k === "%") {
+    c.disp = show(parseFloat(c.disp) / 100);
+  } else {
+    const v = parseFloat(c.disp);
+    if (c.op && !c.fresh) { c.acc = apply(c.acc, v, c.op); c.disp = show(c.acc); } else c.acc = v;
+    c.op = k === "=" ? null : k;
+    c.fresh = true;
+  }
+}
+function calcScreen() {
+  const keys = ["C", "±", "%", "÷", "7", "8", "9", "×", "4", "5", "6", "−", "1", "2", "3", "+", "0", ".", "="];
+  return `<div class="head dark"><button data-act="home">‹</button><div class="who"><b>Calculadora</b></div></div>
+    <div class="calc"><div class="cdisp">${esc(S.calc.disp)}</div>
+      <div class="ckeys">${keys.map((k) => `<button data-act="calc" data-k="${k}" class="ck ${/[÷×−+=]/.test(k) ? "op" : /[C±%]/.test(k) ? "fn" : ""} ${k === "0" ? "zero" : ""}">${k}</button>`).join("")}</div></div>`;
+}
+
+/* ============ relogio do mundo ============ */
+const swText = () => {
+  const t = S.sw.acc + (S.sw.run ? performance.now() - S.sw.t0 : 0);
+  const m = Math.floor(t / 60000), sec = Math.floor(t / 1000) % 60, d = Math.floor(t / 100) % 10;
+  return `${String(m).padStart(2, "0")}:${String(sec).padStart(2, "0")}.${d}`;
+};
+const clockState = () => (S.clock.speed === 0 ? "⏸ Tempo parado" : S.clock.speed > 1 ? "⏩ Tempo acelerado" : "Hora do mundo");
+function tickClock() {
+  const now = gnow();
+  const set = (id, t) => { const e = document.getElementById(id); if (e && e.textContent !== t) e.textContent = t; };
+  set("clock", fmtTime(now)); set("bigtime", fmtTime(now)); set("bigdate", fmtDateLong(now));
+  set("wtime", fmtTime(now)); set("wdate", fmtDateLong(now)); set("wstate", clockState());
+  if (document.getElementById("sw")) set("sw", swText());
+}
+async function writeClock(c) {
+  S.clock = c;
+  if (OBR.isAvailable) { try { await OBR.room.setMetadata({ [CLOCK_KEY]: c }); } catch { toast("Não foi possível salvar o relógio"); } }
+  tickClock();
+}
+function clockScreen() {
+  const now = gnow();
+  const gm = S.isGM ? `<div class="form" style="border-bottom:1px solid #1d2a31">
+      <b>Controle do tempo (mestre)</b>
+      <div style="display:flex;gap:8px"><div style="flex:1"><label>Data</label><input type="date" id="ck-d" value="${toInputDate(now)}"></div>
+        <div style="flex:1"><label>Hora</label><input type="time" id="ck-t" value="${toInputTime(now)}"></div></div>
+      <label>Velocidade</label>
+      <select id="ck-s">${SPEEDS.map(([v, l]) => `<option value="${v}" ${v === S.clock.speed ? "selected" : ""}>${l}</option>`).join("")}</select>
+      <button class="btn" data-act="clk-apply">Aplicar data e hora</button>
+      <div class="gmrow">${[["−1h", -3600000], ["−10min", -600000], ["+10min", 600000], ["+1h", 3600000], ["+8h", 28800000], ["+1 dia", 86400000]].map(([l, ms]) => `<button class="btn s alt" data-act="clk-add" data-ms="${ms}">${l}</button>`).join("")}</div>
+      <div class="hint">O relógio também fica no topo do mapa.</div></div>` : "";
+  return `<div class="head dark"><button data-act="home">‹</button><div class="who"><b>Relógio</b></div></div>
+    <div class="body"><div class="wclock"><b id="wtime">${fmtTime(now)}</b><span id="wdate">${fmtDateLong(now)}</span>
+      <small id="wstate">${clockState()}</small></div>
+      ${gm}
+      <div class="form"><b>Cronômetro</b><div class="swt" id="sw">${swText()}</div>
+        <div style="display:flex;gap:8px"><button class="btn" style="flex:1" data-act="sw-toggle">${S.sw.run ? "Pausar" : "Iniciar"}</button><button class="btn alt" style="flex:1" data-act="sw-reset">Zerar</button></div></div>
+    </div>`;
+}
+
+/* ============ calendario ============ */
+function calendarScreen() {
+  const nd = new Date(gnow());
+  if (!S.cal) S.cal = { y: nd.getUTCFullYear(), m: nd.getUTCMonth() };
+  const { y, m } = S.cal;
+  const first = new Date(Date.UTC(y, m, 1));
+  const dim = new Date(Date.UTC(y, m + 1, 0)).getUTCDate();
+  const isNow = nd.getUTCFullYear() === y && nd.getUTCMonth() === m;
+  const cells = [...Array(first.getUTCDay()).fill(""), ...Array.from({ length: dim }, (_, i) => i + 1)];
+  return `<div class="head dark"><button data-act="home">‹</button><div class="who"><b>Calendário</b></div><button data-act="cal-today" title="Hoje">⟲</button></div>
+    <div class="body"><div class="calhead"><button data-act="cal-prev">‹</button><b>${first.toLocaleDateString("pt-BR", { month: "long", year: "numeric", timeZone: "UTC" })}</b><button data-act="cal-next">›</button></div>
+      <div class="calgrid">${["D", "S", "T", "Q", "Q", "S", "S"].map((d) => `<i class="wd">${d}</i>`).join("")}
+        ${cells.map((d) => `<i class="${d && isNow && d === nd.getUTCDate() ? "today" : ""}">${d}</i>`).join("")}</div>
+      <div class="hint" style="padding:14px 18px">Hoje no mundo: ${fmtDateLong(gnow())}</div></div>`;
+}
+function flashScreen() {
+  return `<div class="flash" data-act="home"><span>🔦<br>Toque para apagar</span></div>`;
+}
+
 /* ============ acoes ============ */
 function genNumber() {
   let n;
@@ -559,15 +743,29 @@ async function ensureChat(kind, name, phoneIds) {
   return chat;
 }
 
-async function startChat() {
+async function openDm(other) {
   const p = cur();
-  const d = digits($("#num").value);
-  const other = S.phones.find((x) => x.number === d);
   if (!other) return toast("Número não encontrado");
   if (other.id === p.id) return toast("Esse é o seu próprio número");
   let chat = S.chats.find((c) => c.kind === "dm" && memberIds(c.id).includes(p.id) && memberIds(c.id).includes(other.id));
   try { if (!chat) chat = await ensureChat("dm", null, [p.id, other.id]); } catch (e) { return toast("Erro: " + e.message); }
   openChat(chat.id);
+}
+async function startChat() {
+  const p = cur();
+  const other = S.phones.find((x) => x.number === digits($("#num").value));
+  if (!other) return toast("Número não encontrado");
+  const nm = $("#num-name")?.value.trim();
+  if (nm && p.kind === "player" && other.id !== p.id) await upsertContact(other.id, nm);
+  return openDm(other);
+}
+async function upsertContact(targetId, alias) {
+  const p = cur();
+  const { data, error } = await sb.from("contacts").upsert({ room: S.room, owner_id: p.id, target_id: targetId, alias }, { onConflict: "owner_id,target_id" }).select().single();
+  if (error) { toast("Não salvou o contato: " + error.message); return false; }
+  const i = S.contacts.findIndex((x) => x.id === data.id);
+  if (i >= 0) S.contacts[i] = data; else S.contacts.push(data);
+  return true;
 }
 
 async function createGroup() {
@@ -595,8 +793,8 @@ async function send() {
   const body = el.value.trim();
   const p = cur();
   if (!body || !canSend()) return;
-  el.value = ""; S.draft = "";
-  const { data, error } = await sb.from("messages").insert({ room: S.room, chat_id: S.chatId, sender_id: p.id, body }).select().single();
+  el.value = ""; S.draft = ""; el.style.height = "auto";
+  const { data, error } = await sb.from("messages").insert({ room: S.room, chat_id: S.chatId, sender_id: p.id, body, game_ts: Math.round(gnow()) }).select().single();
   if (error) { el.value = body; return toast("Não enviou: " + error.message); }
   addMsg(data);
   markRead(p.id, S.chatId);
@@ -608,9 +806,9 @@ async function claim() {
   const d = digits($("#claimnum").value);
   const ph = S.phones.find((x) => x.number === d && x.kind === "player");
   if (!ph) return toast("Número não encontrado");
+  if (ph.player_id && ph.player_id !== S.playerId) return toast("Esse número já é de outro jogador. Peça ao mestre para liberar.");
   const { error } = await sb.from("phones").update({ player_id: S.playerId }).eq("id", ph.id);
   if (error) return toast("Erro: " + error.message);
-  lsSet(`zw:claim:${S.room}`, ph.id);
   ph.player_id = S.playerId;
   S.screen = "home";
   render();
@@ -672,14 +870,16 @@ async function pickImage() {
 }
 
 /* ============ exportar ============ */
-function chatText(chat) {
-  const names = memberIds(chat.id).map((id) => phoneById(id)?.name || "?");
+function chatText(chat, viewer) {
+  const nm = (id) => { const ph = phoneById(id); return viewer ? nameFor(viewer, ph).short : ph?.name || "?"; };
+  const names = memberIds(chat.id).map(nm);
   const title = chat.kind === "group" ? `Grupo "${chat.name}" (${names.join(", ")})` : `Conversa: ${names.join(" ↔ ")}`;
-  let lines = [`=== ${title} ===`], prev = null;
+  let lines = [`=== ${title} ===`], prevDay = null;
   for (const m of msgsOf(chat.id)) {
-    if (!prev || !sameDay(prev, m.created_at)) lines.push(`\n--- ${dayOf(m.created_at)} ---`);
-    prev = m.created_at;
-    lines.push(`[${timeOf(m.created_at)}] ${phoneById(m.sender_id)?.name || "?"}: ${m.body}`);
+    const dd = mDay(m);
+    if (dd !== prevDay) lines.push(`\n--- ${dd} ---`);
+    prevDay = dd;
+    lines.push(`[${mTime(m)}] ${nm(m.sender_id)}: ${m.body}`);
   }
   return lines.join("\n");
 }
@@ -723,6 +923,58 @@ $app.addEventListener("click", async (e) => {
       return go("notes");
     }
     case "games": return go("games");
+    case "contacts": return go("contacts");
+    case "calcapp": return go("calc");
+    case "clockapp": return go("clock");
+    case "calendar": S.cal = null; return go("calendar");
+    case "flash": return go("flash");
+    case "calc": calcPress(el.dataset.k); return render();
+    case "cal-prev": S.cal.m--; if (S.cal.m < 0) { S.cal.m = 11; S.cal.y--; } return render();
+    case "cal-next": S.cal.m++; if (S.cal.m > 11) { S.cal.m = 0; S.cal.y++; } return render();
+    case "cal-today": S.cal = null; return render();
+    case "sw-toggle": { const t = performance.now(); if (S.sw.run) { S.sw.acc += t - S.sw.t0; S.sw.run = false; } else { S.sw.t0 = t; S.sw.run = true; } return render(); }
+    case "sw-reset": S.sw = { run: false, t0: 0, acc: 0 }; return render();
+    case "clk-add": await writeClock(makeClock(gnow() + Number(el.dataset.ms), S.clock.speed)); return render();
+    case "clk-apply": {
+      const ms = fromInputs($("#ck-d").value, $("#ck-t").value);
+      if (Number.isNaN(ms)) return toast("Data ou hora inválida");
+      await writeClock(makeClock(ms, Number($("#ck-s").value)));
+      toast("Hora do mundo atualizada");
+      return render();
+    }
+    case "contact-chat": return openDm(phoneById(el.dataset.id));
+    case "contact-rename": S.renaming = !S.renaming; return render();
+    case "contact-save": {
+      const alias = $("#cn-name").value.trim();
+      if (!alias) return toast("Digite um nome");
+      if (await upsertContact(el.dataset.id, alias)) { S.renaming = false; render(); }
+      return;
+    }
+    case "contact-add": {
+      const other = S.phones.find((x) => x.number === digits($("#ct-num").value));
+      const alias = $("#ct-name").value.trim();
+      if (!other) return toast("Número não encontrado");
+      if (other.id === cur().id) return toast("Esse é o seu próprio número");
+      if (!alias) return toast("Digite um nome");
+      if (await upsertContact(other.id, alias)) { toast("Contato salvo"); render(); }
+      return;
+    }
+    case "contact-edit": S.contactEdit = el.dataset.id; return render();
+    case "contact-edit-save": {
+      const c = S.contacts.find((x) => x.id === el.dataset.id);
+      const alias = $("#ct-edit").value.trim();
+      S.contactEdit = null;
+      if (c && alias) await upsertContact(c.target_id, alias);
+      return render();
+    }
+    case "contact-del": {
+      if (S.delArm !== el.dataset.id) { S.delArm = el.dataset.id; return render(); }
+      S.delArm = null;
+      const { error } = await sb.from("contacts").delete().eq("id", el.dataset.id);
+      if (error) return toast("Erro: " + error.message);
+      S.contacts = S.contacts.filter((x) => x.id !== el.dataset.id);
+      return render();
+    }
     case "game-play": S.gameId = el.dataset.id; S.gameFresh = true; return go("game");
     case "board": S.gameId = el.dataset.id || S.gameId; S.scoreEdit = null; return go("board");
     case "score-set": {
@@ -759,10 +1011,19 @@ $app.addEventListener("click", async (e) => {
     }
     case "export-chat": {
       const chat = S.chats.find((c) => c.id === S.chatId);
-      return download(`zapwhat-${chatInfo(chat, cur().id).name.replace(/[^\p{L}\p{N}]+/gu, "-")}-${fileDate()}.txt`, chatText(chat));
+      S.exp = { back: S.screen, name: `zapwhat-${chatInfo(chat, cur().id).name.replace(/[^\p{L}\p{N}]+/gu, "-")}-${fileDate()}.txt`, text: chatText(chat, S.isGM ? null : cur()) };
+      return go("export");
     }
     case "export-all":
-      return download(`zapwhat-todas-as-conversas-${fileDate()}.txt`, S.chats.map(chatText).join("\n\n\n") || "Nenhuma conversa.");
+      S.exp = { back: S.screen, name: `zapwhat-todas-as-conversas-${fileDate()}.txt`, text: S.chats.map((c) => chatText(c, null)).join("\n\n\n") || "Nenhuma conversa." };
+      return go("export");
+    case "exp-back": return go(S.exp?.back || "home");
+    case "exp-download": return download(S.exp.name, S.exp.text);
+    case "exp-copy": {
+      const ta = $("#exp-text");
+      try { await navigator.clipboard.writeText(S.exp.text); } catch { ta.select(); try { document.execCommand("copy"); } catch {} }
+      return toast("Copiado!");
+    }
     case "gm-form": S.form = { mode: el.dataset.mode, id: el.dataset.id || null }; return render();
     case "gm-cancel": S.form = null; return render();
     case "gm-save": return gmSave();
@@ -771,7 +1032,8 @@ $app.addEventListener("click", async (e) => {
     case "gm-view": S.viewId = el.dataset.id; lsSet(`zw:view:${S.room}`, S.viewId); return go("zap");
   }
 });
-$app.addEventListener("change", (e) => {
+$app.addEventListener("change", async (e) => {
+  if (e.target.id === "ck-s") { await writeClock(makeClock(gnow(), Number(e.target.value))); return; }
   if (e.target.id === "viewsel") {
     S.viewId = e.target.value || null;
     lsSet(`zw:view:${S.room}`, S.viewId);
@@ -780,6 +1042,7 @@ $app.addEventListener("change", (e) => {
   }
 });
 $app.addEventListener("input", (e) => {
+  if (e.target.id === "inp") { e.target.style.height = "auto"; e.target.style.height = Math.min(e.target.scrollHeight, 90) + "px"; }
   if (e.target.id === "n-title" || e.target.id === "n-body") {
     noteFromDom();
     clearTimeout(noteTimer);
@@ -790,6 +1053,7 @@ $app.addEventListener("keydown", (e) => {
   if (e.target.id === "inp" && e.key === "Enter" && !e.shiftKey) { e.preventDefault(); send(); }
   if (e.target.id === "claimnum" && e.key === "Enter") claim();
   if (e.target.id === "num" && e.key === "Enter") startChat();
+  if (e.target.id === "cn-name" && e.key === "Enter") $app.querySelector("[data-act=contact-save]")?.click();
 });
 
 /* ============ inicio ============ */
@@ -801,6 +1065,10 @@ async function init() {
     S.playerName = await OBR.player.getName();
     S.party = await OBR.party.getPlayers();
     OBR.party.onChange((p) => { S.party = p; });
+    try {
+      S.clock = normClock((await OBR.room.getMetadata())[CLOCK_KEY]);
+      OBR.room.onMetadataChange((md) => { S.clock = normClock(md[CLOCK_KEY]); tickClock(); });
+    } catch {}
   } else {
     // modo teste fora do Owlbear: ?room=teste&gm=1&pid=abc
     const q = new URLSearchParams(location.search);
@@ -817,10 +1085,11 @@ async function init() {
   await loadAll();
   if (S.isGM) S.viewId = lsGet(`zw:view:${S.room}`) && phoneById(lsGet(`zw:view:${S.room}`)) ? lsGet(`zw:view:${S.room}`) : S.phones.find((p) => p.kind === "npc")?.id || null;
   S.screen = S.isGM && !S.viewId ? "gm" : "home";
+  restoreUi();
   render();
   subscribe();
   updateBadge();
-  setInterval(() => { const c = $("#clock"); if (c) c.textContent = new Date().toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit" }); }, 15000);
+  setInterval(tickClock, 250);
 }
 
 if (OBR.isAvailable) OBR.onReady(init);

@@ -9,6 +9,8 @@
    - **anon public key**
 4. Abra o arquivo `config.js` e cole os dois valores no lugar do texto `COLE_AQUI...`.
 
+> Atualizações do banco: rode também o `supabase_update_2.sql` (contatos e hora do mundo nas mensagens).
+
 > Se você já tinha rodado o `supabase.sql` antes da versão com Notas e Jogos, rode só o `supabase_update_1.sql` (ele cria as tabelas novas).
 
 ## 2. Hospedar no GitHub Pages
@@ -40,6 +42,24 @@ Se o ícone ou a tela não carregarem, edite o `manifest.json` e troque `icon.sv
 - **Zapwhat 3 → ＋ Conversa**: digite o número de alguém. **👥 Grupo**: nome + números (pode incluir NPCs).
 - **Ajustes**: troca o papel de parede (cores ou link de imagem).
 - **⤓** dentro da conversa exporta aquela conversa em `.txt`.
+
+**Contatos**
+- Quando um player recebe mensagem de um número que não salvou, aparece "Desconhecido · número". Ele toca no campo no topo da conversa, digita um nome e salva. Também dá para renomear (✎), ou gerenciar tudo no app **Contatos**.
+- NPCs sempre veem os nomes reais. Quando você (mestre) abre o celular de um player, vê o que ele vê e o nome real aparece junto, em "real: ...".
+
+**Relógio do mundo**
+- Fica fixo no topo do mapa para todos. Só o mestre vê o botão ⚙ para mudar data, hora e velocidade (parado, tempo real, acelerado).
+- O mesmo relógio aparece nos celulares (barra de status, tela inicial, app Relógio, app Calendário) e nas mensagens, que ficam marcadas com a hora do mundo. O mestre também controla a hora pelo app Relógio, dentro do celular.
+- Depois de atualizar a extensão, remova e adicione de novo no Owlbear, porque o manifest mudou.
+
+**Avisos e melhorias da v1.2**
+- Com o celular fechado, chega um aviso no Owlbear e um número no ícone quando alguém escreve (para o mestre, quando escrevem para um NPC).
+- O celular reabre na tela onde você parou (conversa, nota etc.).
+- Exportar agora abre uma tela com o texto, com botões **Baixar** e **Copiar** (o download às vezes é bloqueado dentro do Owlbear).
+- Um player não consegue mais "roubar" o número de outro: se o número já é de alguém, o mestre precisa liberar (Editar → trocar o jogador).
+- No seletor do mestre aparece "N nova(s)" nos NPCs com mensagens não lidas.
+
+**Outros apps:** Calculadora, Relógio (com cronômetro), Calendário e Lanterna.
 
 **Notas e Jogos**
 - **Notas**: cada celular tem as suas, salvas sozinhas. O mestre lê as notas dos players (somente leitura) e escreve nas dos NPCs.

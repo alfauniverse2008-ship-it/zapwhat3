@@ -119,3 +119,31 @@ button{cursor:pointer;border:0;background:none}
 .gover .btn{min-width:190px}
 .rank{width:28px;text-align:center;font-weight:700;font-size:18px;flex-shrink:0}
 .scin{width:80px;background:#202c33;border:1px solid #2c3a49;border-radius:8px;padding:6px;text-align:center}
+
+/* contatos */
+.head.contacts{background:#1565c0}
+.cnin{flex:1;min-width:0;background:#202c33;border:1px solid #2c3a49;border-radius:8px;padding:7px 10px;outline:none}
+
+/* calculadora */
+.calc{flex:1;min-height:0;display:flex;flex-direction:column;background:#0d1114}
+.cdisp{flex:1;display:flex;align-items:flex-end;justify-content:flex-end;padding:16px 20px;font-size:52px;font-weight:300;overflow:hidden;word-break:break-all}
+.ckeys{display:grid;grid-template-columns:repeat(4,1fr);gap:10px;padding:12px 14px 16px}
+.ck{height:62px;border-radius:50px;background:#2b3238;font-size:22px;color:#fff}
+.ck.fn{background:#59636b}
+.ck.op{background:#f08c1a}
+.ck.zero{grid-column:span 2;text-align:left;padding-left:26px}
+.ck:active{filter:brightness(1.3)}
+
+/* relogio e calendario */
+.wclock{display:flex;flex-direction:column;align-items:center;padding:26px 10px 18px;gap:4px}
+.wclock b{font-size:64px;font-weight:300;font-variant-numeric:tabular-nums}
+.wclock span{font-size:15px;text-transform:capitalize;color:#cfd8dc}
+.wclock small{color:#8696a0}
+.swt{font-size:38px;text-align:center;font-variant-numeric:tabular-nums;font-weight:300}
+.calhead{display:flex;align-items:center;justify-content:space-between;padding:14px 18px;text-transform:capitalize;font-size:17px}
+.calhead button{font-size:26px;padding:0 12px;color:#fff}
+.calgrid{display:grid;grid-template-columns:repeat(7,1fr);gap:4px;padding:0 12px;text-align:center}
+.calgrid i{font-style:normal;padding:9px 0;border-radius:50%;font-size:15px}
+.calgrid i.wd{color:#8696a0;font-size:12px}
+.calgrid i.today{background:#0f8f78;font-weight:700}
+.flash{flex:1;background:#fffbe0;display:grid;place-items:center;text-align:center;color:#6d6a55;font-size:18px;cursor:pointer;line-height:1.8}

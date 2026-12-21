@@ -1,0 +1,97 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Relógio do mundo</title>
+<style>
+  *{box-sizing:border-box;margin:0;padding:0}
+  html,body{background:transparent;font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;color:#fff;overflow:hidden}
+  .box{background:#141b24ee;border:1px solid #ffffff22;border-radius:16px;box-shadow:0 4px 16px #0009;overflow:hidden}
+  .bar{display:flex;align-items:center;gap:10px;padding:7px 12px;height:50px}
+  .t{font-size:22px;font-weight:700;font-variant-numeric:tabular-nums}
+  .d{flex:1;font-size:12px;line-height:1.2;color:#cfd8dc;text-transform:capitalize}
+  .st{font-size:13px}
+  button{border:0;cursor:pointer;color:#fff;font:inherit}
+  #cfg{background:#2c3a49;border-radius:8px;padding:5px 9px}
+  .panel{padding:4px 12px 12px;display:flex;flex-direction:column;gap:8px}
+  .panel label{font-size:11px;color:#8fa3b3}
+  .panel input,.panel select{width:100%;background:#202c33;border:1px solid #2c3a49;border-radius:8px;padding:7px 9px;color:#fff;font:inherit;color-scheme:dark}
+  .row{display:flex;gap:6px}
+  .row>*{flex:1}
+  .b{background:#2c3a49;border-radius:8px;padding:6px 4px;font-size:12px}
+  .go{background:#0f8f78;border-radius:8px;padding:8px;font-weight:600}
+  [hidden]{display:none!important}
+</style>
+</head>
+<body>
+<div class="box">
+  <div class="bar"><span class="t" id="t">--:--</span><span class="d" id="d"></span><span class="st" id="st"></span><button id="cfg" hidden>⚙</button></div>
+  <div class="panel" id="panel" hidden>
+    <div class="row">
+      <div><label>Data</label><input type="date" id="in-d"></div>
+      <div><label>Hora</label><input type="time" id="in-t"></div>
+    </div>
+    <div><label>Velocidade do tempo</label><select id="in-s"></select></div>
+    <button class="go" id="apply">Aplicar</button>
+    <label>Ajuste rápido</label>
+    <div class="row"><button class="b" data-add="-3600000">−1h</button><button class="b" data-add="-600000">−10min</button><button class="b" data-add="600000">+10min</button><button class="b" data-add="3600000">+1h</button></div>
+    <div class="row"><button class="b" data-add="28800000">+8h</button><button class="b" data-add="86400000">+1 dia</button><button class="b" data-add="604800000">+1 sem</button></div>
+  </div>
+</div>
+<script type="module">
+import OBR from "https://esm.sh/@owlbear-rodeo/sdk@3";
+import { CLOCK_KEY, normClock, clockNow, makeClock, SPEEDS, fmtTime, fmtDateMid, toInputDate, toInputTime, fromInputs } from "./clock.js";
+
+const $ = (s) => document.querySelector(s);
+const ID = "zw-clock";
+let clock = normClock(null), isGM = false, open = false;
+
+function paint() {
+  const now = clockNow(clock);
+  $("#t").textContent = fmtTime(now);
+  $("#d").textContent = fmtDateMid(now);
+  $("#st").textContent = clock.speed === 0 ? "⏸" : clock.speed > 1 ? "⏩" : "";
+}
+function fillInputs() {
+  const now = clockNow(clock);
+  $("#in-d").value = toInputDate(now);
+  $("#in-t").value = toInputTime(now);
+  $("#in-s").innerHTML = SPEEDS.map(([v, l]) => `<option value="${v}" ${v === clock.speed ? "selected" : ""}>${l}</option>`).join("");
+}
+async function save(c) {
+  clock = c; paint();
+  await OBR.room.setMetadata({ [CLOCK_KEY]: c });
+}
+async function toggle() {
+  open = !open;
+  $("#panel").hidden = !open;
+  if (open) fillInputs();
+  await OBR.popover.setWidth(ID, open ? 300 : 270);
+  await OBR.popover.setHeight(ID, document.querySelector(".box").offsetHeight + 4);
+}
+
+OBR.onReady(async () => {
+  isGM = (await OBR.player.getRole()) === "GM";
+  const m = await OBR.room.getMetadata();
+  clock = normClock(m[CLOCK_KEY]);
+  paint();
+  $("#cfg").hidden = !isGM;
+  OBR.room.onMetadataChange((md) => { clock = normClock(md[CLOCK_KEY]); paint(); });
+  OBR.player.onChange(async (p) => { isGM = p.role === "GM"; $("#cfg").hidden = !isGM; });
+  setInterval(paint, 1000);
+
+  $("#cfg").addEventListener("click", toggle);
+  $("#apply").addEventListener("click", () => {
+    const ms = fromInputs($("#in-d").value, $("#in-t").value);
+    if (Number.isNaN(ms)) return;
+    save(makeClock(ms, Number($("#in-s").value)));
+  });
+  $("#in-s").addEventListener("change", () => save(makeClock(clockNow(clock), Number($("#in-s").value))));
+  document.querySelectorAll("[data-add]").forEach((b) =>
+    b.addEventListener("click", () => { save(makeClock(clockNow(clock) + Number(b.dataset.add), clock.speed)); fillInputs(); })
+  );
+});
+</script>
+</body>
+</html>
